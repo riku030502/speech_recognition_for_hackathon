@@ -1,22 +1,28 @@
-"""「G1，〜」の発話を認識 → ローカル LLM (Ollama) で返答を生成 → VOICEVOX で発話．
+"""「G1，〜」の発話を認識 → LLM でコマンド解析 → コマンド信号を UDP 送信 → 返事を VOICEVOX で発話．
 
 使い方:
-    pixi run assistant                          # この PC のスピーカーで返答
-    pixi run assistant --speaker g1 -i eth0     # G1 実機のスピーカーで返答
-    pixi run assistant --llm-model gemma3:4b    # LLM モデル変更
+    pixi run assistant                          # config.toml の設定で起動
+    pixi run assistant --llm claude             # LLM を Claude API に切り替え
+    pixi run assistant --llm openai --llm-model gpt-4.1
+    pixi run assistant --speaker g1             # G1 実機のスピーカーで返事
+    pixi run assistant --config my_config.toml  # 別の設定ファイル
 """
 
 import argparse
 import ipaddress
 import json
+import re
 import subprocess
 import sys
 import time
+import unicodedata
 
 import sounddevice as sd
 
+from .config import load_config
 from .listener import _device, add_listener_args, listener_from_args
-from .llm import DEFAULT_SYSTEM_PROMPT, OllamaChat
+from .llm import Intent, create_llm
+from .publisher import CommandPublisher
 from .tts import G1Speaker, PcSpeaker, VoicevoxTTS, clean_for_speech
 
 
@@ -38,7 +44,7 @@ def ipv4_interfaces() -> dict[str, list[str]]:
 
 
 def resolve_interface(name: str | None) -> str:
-    """-i 未指定なら G1 のネットワーク (192.168.123.x) にいるインターフェースを自動選択．"""
+    """未指定なら G1 のネットワーク (192.168.123.x) にいるインターフェースを自動選択．"""
     ifaces = ipv4_interfaces()
     listing = "\n".join(f"    {n}: {', '.join(a)}" for n, a in ifaces.items())
     if name:
@@ -54,76 +60,112 @@ def resolve_interface(name: str | None) -> str:
     return found[0]
 
 
+def is_stop_word(text: str, stop_words: list[str]) -> bool:
+    t = unicodedata.normalize("NFKC", text).strip()
+    t = re.sub(r"^[\s、。,.!?！？]+", "", t)
+    return any(t.startswith(w) for w in stop_words)
+
+
 def main():
-    p = argparse.ArgumentParser(description="G1 音声対話（Whisper → Ollama → VOICEVOX）")
+    p = argparse.ArgumentParser(description="G1 音声コマンド（Whisper → LLM → UDP 信号 + VOICEVOX）")
     add_listener_args(p)
-
-    g = p.add_argument_group("LLM (Ollama)")
-    g.add_argument("--llm-model", default="qwen2.5:3b", help="Ollama のモデル名")
-    g.add_argument("--ollama-host", default="http://127.0.0.1:11434")
-    g.add_argument("--system-prompt", default=DEFAULT_SYSTEM_PROMPT, help="LLM へのシステムプロンプト")
-    g.add_argument("--history", type=int, default=5, help="会話履歴として保持する往復数")
-    g.add_argument("--max-tokens", type=int, default=120, help="返答の最大トークン数")
-
-    g = p.add_argument_group("発話")
-    g.add_argument("--speaker", choices=["pc", "g1"], default="pc", help="返答を再生するスピーカー")
-    g.add_argument("-i", "--interface", help="G1 と接続しているネットワークインターフェース名（省略時は 192.168.123.x のものを自動選択）")
-    g.add_argument("--g1-volume", type=int, default=None, help="G1 のスピーカー音量 (0〜100)")
+    g = p.add_argument_group("設定（未指定なら config.toml の値）")
+    g.add_argument("--config", default=None, help="設定ファイル（既定: リポジトリ直下の config.toml）")
+    g.add_argument("--llm", choices=["ollama", "claude", "openai"], help="LLM バックエンド")
+    g.add_argument("--llm-model", help="LLM のモデル名")
+    g.add_argument("--speaker", choices=["pc", "g1"], help="返事を再生するスピーカー")
+    g.add_argument("-i", "--interface", help="G1 のネットワークインターフェース（省略時は 192.168.123.x を自動選択）")
+    g.add_argument("--voice", type=int, help="VOICEVOX の話者 ID")
     g.add_argument("--output-device", default=None, help="PC の出力デバイス番号または名前")
     g.add_argument("--voicevox-dir", default=None, help="voicevox_core ディレクトリ（既定: $VOICEVOX_CORE_DIR）")
-    g.add_argument("--voice", type=int, default=3, help="VOICEVOX の話者スタイル ID（3=ずんだもん, 2=四国めたん, 8=春日部つむぎ）")
-    g.add_argument("--vvm", default="0.vvm", help="話者 ID を含む VOICEVOX モデルファイル")
-    g.add_argument("--speed", type=float, default=1.0, help="話速")
-    g.add_argument("--json", action="store_true", help="認識結果と返答を JSON Lines で stdout に出力")
+    g.add_argument("--no-signal", action="store_true", help="コマンド信号を送信しない")
+    g.add_argument("--mute", action="store_true", help="返事を発話しない（信号送信のみ）")
+    g.add_argument("--json", action="store_true", help="送信した信号を stdout にも JSON Lines で出力")
     args = p.parse_args()
 
     if args.list_devices:
         print(sd.query_devices())
         return
-    if args.speaker == "g1":
-        args.interface = resolve_interface(args.interface)
+
+    # --- 設定の読み込み（CLI 引数で上書き） -------------------------------
+    cfg = load_config(args.config)
+    llm_cfg, tts_cfg, sig_cfg = cfg.get("llm", {}), cfg.get("tts", {}), cfg.get("signal", {})
+    actions = cfg.get("actions", [])
+    if args.llm:
+        llm_cfg["backend"] = args.llm
+    if args.llm_model:
+        llm_cfg.setdefault(llm_cfg.get("backend", "ollama"), {})["model"] = args.llm_model
+    speaker_kind = args.speaker or tts_cfg.get("speaker", "pc")
+    stop_words = sig_cfg.get("stop_words", [])
 
     # --- 初期化 ---------------------------------------------------------
-    log("VOICEVOX を初期化中...")
-    tts = VoicevoxTTS(args.voicevox_dir, speaker_id=args.voice, vvm=args.vvm, speed=args.speed)
-    if args.speaker == "g1":
-        log(f"G1 ({args.interface}) に接続中...")
-        speaker = G1Speaker(args.interface, volume=args.g1_volume)
-    else:
-        speaker = PcSpeaker(_device(args.output_device))
+    publisher = None
+    if sig_cfg.get("enabled", True) and not args.no_signal:
+        publisher = CommandPublisher(sig_cfg.get("targets", ["127.0.0.1:50555"]))
+        log(f"コマンド信号の送信先: {', '.join(sig_cfg.get('targets', []))}")
 
-    log(f"LLM '{args.llm_model}' を準備中...")
-    llm = OllamaChat(
-        model=args.llm_model,
-        host=args.ollama_host,
-        system_prompt=args.system_prompt,
-        history_turns=args.history,
-        max_tokens=args.max_tokens,
-    )
+    tts = speaker = None
+    if not args.mute:
+        log("VOICEVOX を初期化中...")
+        tts = VoicevoxTTS(
+            args.voicevox_dir,
+            speaker_id=args.voice if args.voice is not None else tts_cfg.get("voice", 3),
+            vvm=tts_cfg.get("vvm", "0.vvm"),
+            speed=tts_cfg.get("speed", 1.0),
+        )
+        if speaker_kind == "g1":
+            iface = resolve_interface(args.interface or tts_cfg.get("interface") or None)
+            log(f"G1 ({iface}) に接続中...")
+            vol = tts_cfg.get("g1_volume", -1)
+            speaker = G1Speaker(iface, volume=vol if vol >= 0 else None)
+        else:
+            speaker = PcSpeaker(_device(args.output_device))
+
+    backend = llm_cfg.get("backend", "ollama")
+    log(f"LLM: {backend} ({llm_cfg.get(backend, {}).get('model', '')}) を準備中...")
+    llm = create_llm(llm_cfg, actions)
     llm.warmup()
 
     def say(text: str):
-        pcm, sr = tts.synthesize(text)
-        speaker.play(pcm, sr)
+        if speaker is None or not text:
+            return
+        try:
+            pcm, sr = tts.synthesize(clean_for_speech(text))
+            speaker.play(pcm, sr)
+        except Exception as e:
+            log(f"[tts] エラー: {e}")
 
-    # --- 1 回分の対話 -----------------------------------------------------
+    def emit(text: str, intent: Intent):
+        if publisher is None or (intent.action == "none" and not sig_cfg.get("send_none", False)):
+            return
+        msg = publisher.publish(intent.action, intent.target, text, intent.reply)
+        log(f"[signal] #{msg['seq']} action={intent.action} target={intent.target!r}")
+        if args.json:
+            print(json.dumps(msg, ensure_ascii=False), flush=True)
+
+    # --- 1 回分の処理 -----------------------------------------------------
     def on_command(text: str):
         log(f"[you] {text}")
+
+        # 停止は LLM を待たずに即座に送る
+        if is_stop_word(text, stop_words):
+            intent = Intent("stop", "", "止まります。")
+            emit(text, intent)
+            say(intent.reply)
+            return
+
         t0 = time.monotonic()
         try:
-            reply = clean_for_speech(llm.chat(text))
-        except Exception as e:  # LLM が落ちていても認識は続ける
+            intent = llm.interpret(text)
+        except Exception as e:  # LLM が使えなくても認識は続ける
             log(f"[llm] エラー: {e}")
-            reply = "ごめんなさい、うまく考えられませんでした。"
-        t1 = time.monotonic()
-        log(f"[G1]  {reply}   (LLM {t1 - t0:.1f}s)")
-        if args.json:
-            print(json.dumps({"time": time.time(), "text": text, "reply": reply}, ensure_ascii=False), flush=True)
-        if reply:
-            try:
-                say(reply)
-            except Exception as e:
-                log(f"[tts] エラー: {e}")
+            say("ごめんなさい、うまく聞き取れませんでした。")
+            return
+        log(f"[llm] action={intent.action} target={intent.target!r} ({time.monotonic() - t0:.1f}s)")
+        log(f"[G1]  {intent.reply}")
+
+        emit(text, intent)  # 発話より先に信号を送る（ロボット側をすぐ動かせるように）
+        say(intent.reply)
 
     listener = listener_from_args(args, on_command)
     try:

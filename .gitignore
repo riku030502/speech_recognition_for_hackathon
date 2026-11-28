@@ -28,3 +28,6 @@ Thumbs.db
 
 # VSCode
 .vscode
+
+# API キー
+.env

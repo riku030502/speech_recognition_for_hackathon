@@ -9,6 +9,8 @@ version = "0.1.0"
 listen = "python -m speech_recognition.listener"
 # 音声認識 → ローカル LLM (Ollama) → VOICEVOX で返答を発話
 assistant = "python -m speech_recognition.assistant"
+# コマンド信号の受信例
+receive = "python examples/receiver.py"
 # 入力デバイス一覧
 list-devices = "python -m speech_recognition.listener --list-devices"
 # Ollama サーバ（assistant は未起動なら自動で起動します）
@@ -19,6 +21,8 @@ pull-model = "ollama pull qwen2.5:3b"
 test = "python -m unittest discover -s tests -v"
 
 [activation.env]
+# ~/.local の pip パッケージが混ざらないようにする
+PYTHONNOUSERSITE = "1"
 # VOICEVOX core（モデル・辞書・onnxruntime）の場所．別の場所にある場合は書き換えてください
 VOICEVOX_CORE_DIR = "$HOME/voice_ws/src/voicevox_ros2/voicevox_core"
 # モデルをワークスペース外 (~/.ollama) に保存
@@ -38,3 +42,6 @@ voicevox_core = { url = "https://github.com/VOICEVOX/voicevox_core/releases/down
 # G1 実機のスピーカーで再生する場合に使用
 cyclonedds = "==0.10.2"
 unitree_sdk2py = { git = "https://github.com/unitreerobotics/unitree_sdk2_python.git" }
+anthropic = ">=2.14.0, <3"
+openai = ">=3.60.0, <4"
+tomli = ">=2.5.0, <3"
