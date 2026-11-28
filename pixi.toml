@@ -1,0 +1,40 @@
+[workspace]
+channels = ["conda-forge"]
+name = "speech_recognition"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[tasks]
+# G1 ウェイクワード付き音声認識（テキスト出力のみ）
+listen = "python -m speech_recognition.listener"
+# 音声認識 → ローカル LLM (Ollama) → VOICEVOX で返答を発話
+assistant = "python -m speech_recognition.assistant"
+# 入力デバイス一覧
+list-devices = "python -m speech_recognition.listener --list-devices"
+# Ollama サーバ（assistant は未起動なら自動で起動します）
+ollama-serve = "ollama serve"
+# LLM モデルのダウンロード
+pull-model = "ollama pull qwen2.5:3b"
+# ウェイクワード判定のテスト
+test = "python -m unittest discover -s tests -v"
+
+[activation.env]
+# VOICEVOX core（モデル・辞書・onnxruntime）の場所．別の場所にある場合は書き換えてください
+VOICEVOX_CORE_DIR = "$HOME/voice_ws/src/voicevox_ros2/voicevox_core"
+# モデルをワークスペース外 (~/.ollama) に保存
+OLLAMA_MODELS = "$HOME/.ollama/models"
+
+[dependencies]
+python = "3.10.*"
+numpy = ">=1.26"
+ollama = "*"
+
+[pypi-dependencies]
+faster-whisper = ">=1.0"
+# Linux ではシステムの libportaudio2 (PulseAudio/PipeWire 経由) を使うため PyPI 版を利用
+sounddevice = ">=0.4"
+webrtcvad-wheels = ">=2.0.14"
+voicevox_core = { url = "https://github.com/VOICEVOX/voicevox_core/releases/download/0.16.1/voicevox_core-0.16.1-cp310-abi3-manylinux_2_34_x86_64.whl" }
+# G1 実機のスピーカーで再生する場合に使用
+cyclonedds = "==0.10.2"
+unitree_sdk2py = { git = "https://github.com/unitreerobotics/unitree_sdk2_python.git" }
